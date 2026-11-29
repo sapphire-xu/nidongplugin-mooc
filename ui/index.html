@@ -698,9 +698,12 @@
         savedUser: "",
         savedPass: "",
         notifiedIds: [],
-        lastCheckMs: 0
+        lastCheckMs: 0,
+        lastFailMs: 0,
+        lastPullOk: false
       };
       let moocUser = null; // { uid, name }
+      let sessionExpired = false;
       let logs = [];
       let checkInFlight = false;
       let gradeInFlight = false;
@@ -851,6 +854,12 @@
       }
 
       function updateAuthUI() {
+        if (sessionExpired) {
+          authPill.textContent = "MOOC 登录已失效，请重新登录";
+          authPill.className = "pill warn";
+          btnLogout.style.display = "inline-block";
+          return;
+        }
         if (moocUser) {
           authPill.textContent = "已登录 MOOC：" + moocUser.name + (moocUser.uid ? " (UID: " + moocUser.uid + ")" : "");
           authPill.className = "pill";
@@ -860,6 +869,42 @@
           authPill.className = "pill warn";
           btnLogout.style.display = "none";
         }
+      }
+
+      function isRpcAuthFailure(json) {
+        if (!json || typeof json !== "object") return false;
+        const msg = String(json.message || json.msg || "");
+        if (json.code === -2 || json.code === -1002 || json.code === 1) return true;
+        return /not_auth|未登录|尚未登录/i.test(msg);
+      }
+
+      function positiveId(v) {
+        const n = Number(v);
+        return !isNaN(n) && n > 0;
+      }
+
+      // 列表接口在互评出分前经常没有 userScore。答卷 id、提交次数、submitStatus 以及互评详情都算已交。
+      function isAnswerSubmitted(test, vo) {
+        test = test || {};
+        vo = vo || {};
+        const statusRaw = test.submitStatus != null ? test.submitStatus : vo.submitStatus;
+        const statusNum = Number(statusRaw);
+        return Boolean(
+          test.userScore != null ||
+          vo.userScore != null ||
+          Number(test.usedTryCount) > 0 ||
+          Number(vo.usedTryCount) > 0 ||
+          Number(test.submitCount) > 0 ||
+          Number(vo.submitCount) > 0 ||
+          positiveId(test.aid) ||
+          positiveId(vo.aid) ||
+          positiveId(test.answerFormId) ||
+          positiveId(test.answerformId) ||
+          positiveId(vo.answerFormId) ||
+          positiveId(vo.answerformId) ||
+          statusNum === 1 ||
+          statusNum === 2
+        );
       }
 
       // 精确解析 MocEvaluateBean.getEvaluateDetail.dwr 返回的互评与自评状态
@@ -1001,6 +1046,7 @@
         let cookies = await window.nidong.auth.getCookies();
         if (!cookies || (!cookies["STUDY_SESS"] && !cookies["STUDY_INFO"])) {
           moocUser = null;
+          sessionExpired = false;
           updateAuthUI();
           return false;
         }
@@ -1016,7 +1062,8 @@
 
         moocUser = parseStudyInfoCookie(cookies) || { name: "已认证会话", uid: "" };
 
-        // 尝试调用 getMocMember.rpc 补充真实昵称（部分会话此接口会返回 code=-2，不影响后续课程与互评接口）
+        // getMocMember 的 code=-2 有时不影响课程接口；code=1 / not_auth 才是登录失效。
+        let memberAuthDead = false;
         try {
           const memResp = await window.nidong.http.fetch({
             url: "https://www.icourse163.org/web/j/memberBean.getMocMember.rpc",
@@ -1025,18 +1072,29 @@
             body: ""
           });
           const memJson = JSON.parse(memResp.body);
+          const memMsg = String((memJson && (memJson.message || memJson.msg)) || "");
           if (memJson && memJson.code === 0 && memJson.result) {
             moocUser = {
               name: memJson.result.nickName || memJson.result.realName || moocUser.name,
               uid: String(memJson.result.id || moocUser.uid || "")
             };
+            sessionExpired = false;
+          } else if (memJson && (memJson.code === 1 || /not_auth/i.test(memMsg))) {
+            memberAuthDead = true;
+            addLog("MOOC 会话校验失败：code=" + memJson.code + (memMsg ? " " + memMsg : ""));
+          } else if (memJson && memJson.code != null && memJson.code !== 0) {
+            addLog("MOOC 会话校验返回 code=" + memJson.code + (memMsg ? " " + memMsg : "") + "，继续尝试课程列表。");
           }
         } catch (_) {}
 
+        if (memberAuthDead) sessionExpired = true;
         updateAuthUI();
         addLog("正在从中国大学MOOC拉取在修课程列表 (MOOC + SPOC)…");
 
         const courses = [];
+        let courseAuthDead = false;
+        let coursePageErrors = 0;
+        let coursePagesOk = 0;
         await Promise.all([1, 2].map(async function(cType) {
           try {
             const cResp = await window.nidong.http.fetch({
@@ -1046,7 +1104,15 @@
               body: "type=30&p=1&psize=30&courseType=" + cType
             });
             const cJson = JSON.parse(cResp.body);
-            const list = (cJson && cJson.result && (cJson.result.result || cJson.result.list)) || [];
+            if (!cJson || cJson.code !== 0) {
+              coursePageErrors++;
+              const msg = String((cJson && (cJson.message || cJson.msg)) || "");
+              addLog("课程分页被拒绝 (courseType=" + cType + ") code=" + (cJson && cJson.code) + (msg ? " " + msg : ""));
+              if (isRpcAuthFailure(cJson)) courseAuthDead = true;
+              return;
+            }
+            coursePagesOk++;
+            const list = (cJson.result && (cJson.result.result || cJson.result.list)) || [];
             list.forEach(function(item) {
               const termId = (item.termPanel && item.termPanel.id) || item.currentTermId || item.termId;
               const schoolShort = (item.schoolPanel && item.schoolPanel.shortName) || "";
@@ -1061,12 +1127,29 @@
               }
             });
           } catch (e) {
+            coursePageErrors++;
             addLog("拉取课程分页 (courseType=" + cType + ") 失败：" + e.message);
           }
         }));
 
+        if (courses.length === 0) {
+          if (memberAuthDead || courseAuthDead) {
+            sessionExpired = true;
+            updateAuthUI();
+            addLog("MOOC 登录已失效，课程列表为空。请重新登录后再点「立即拉取 / 巡检」。本地作业表未改动。");
+          } else if (coursePagesOk === 0 || coursePageErrors > 0) {
+            addLog("课程列表拉取失败，本地作业表未改动。");
+          } else {
+            addLog("课程列表为空，本地作业表未改动，缓存时间未刷新。");
+          }
+          return false;
+        }
+
+        sessionExpired = false;
+        updateAuthUI();
         addLog("共发现 " + courses.length + " 门正在进行的课程，正在并发扫描各课程章节测验、作业与互评阶段…");
         const pulledHomeworks = [];
+        let termAuthDead = false;
         const nowMs = Date.now();
         const prevByTid = {};
         homeworks.forEach(function(item) {
@@ -1082,7 +1165,16 @@
               body: "termId=" + encodeURIComponent(c.termId)
             });
             const tJson = JSON.parse(tResp.body);
-            const termDto = tJson && tJson.result && (tJson.result.mocTermDto || tJson.result);
+            if (!tJson || tJson.code !== 0) {
+              const msg = String((tJson && (tJson.message || tJson.msg)) || "");
+              addLog("解析课程《" + c.courseName + "》章节被拒绝 code=" + (tJson && tJson.code) + (msg ? " " + msg : ""));
+              if (isRpcAuthFailure(tJson)) {
+                termAuthDead = true;
+                throw new Error("登录已失效");
+              }
+              return;
+            }
+            const termDto = tJson.result && (tJson.result.mocTermDto || tJson.result);
             const chapters = (termDto && termDto.chapters) || [];
             const courseEntries = [];
 
@@ -1103,13 +1195,7 @@
                 const dlDate = new Date(dlMs);
                 if (isNaN(dlDate.getTime())) continue;
 
-                const completed = Boolean(
-                  test.userScore != null ||
-                  (test.usedTryCount && test.usedTryCount > 0) ||
-                  (test.aid && test.aid > 0) ||
-                  test.submitStatus === 1 ||
-                  test.submitStatus === 2
-                );
+                const completed = isAnswerSubmitted(test, vo);
 
                 const evalStartMs = Number(test.evaluateStart || 0);
                 const evalEndMs = Number(test.evaluateEnd || 0);
@@ -1163,7 +1249,9 @@
               if (!item.hasPeerReview) return;
               const inEval = nowMs >= item.evaluateStartMs && nowMs <= item.evaluateEndMs;
               const afterEval = nowMs > item.evaluateEndMs;
-              if (!inEval && !afterEval) return;
+              const beforeEval = nowMs < item.evaluateStartMs;
+              // 提交阶段列表字段经常是空的。未完成的互评作业要再问一次详情，eligible 表示已经交卷。
+              if (!inEval && !afterEval && !(beforeEval && !item.completed)) return;
 
               const prev = prevByTid[item.tid];
               if (afterEval && prev && prev.evalFetchedAfterEnd && prev.evaluateEndMs === item.evaluateEndMs) {
@@ -1179,6 +1267,7 @@
               try {
                 const detail = await fetchEvaluateDetail(item.tid);
                 if (detail && detail.eligible) {
+                  item.completed = true;
                   item.peerTotal = detail.total;
                   item.peerDone = detail.done;
                   item.selfRequired = detail.selfRequired;
@@ -1218,10 +1307,15 @@
           renderTable();
           addLog("成功从中国大学MOOC同步到 " + pulledHomeworks.length + " 项真实作业/测验！");
           return true;
-        } else {
-          addLog("当前账号在修课程中暂未发现带有截止时间的测验或作业。");
-          return true;
         }
+        if (termAuthDead) {
+          sessionExpired = true;
+          updateAuthUI();
+          addLog("MOOC 登录已失效，章节没有拉下来。本地作业表未改动。");
+          return false;
+        }
+        addLog("已登录，但没有解析出带截止时间的测验或作业。本地作业表未改动，缓存时间未刷新。");
+        return false;
       }
 
       function updateCourseFilterOptions() {
@@ -1722,7 +1816,15 @@
           const prevNotified = new Set(Array.isArray(config.notifiedIds) ? config.notifiedIds : []);
           const hadPrevBaseline = prevNotified.size > 0;
 
-          await pullRealMoocCoursesAndHomeworks();
+          const pulled = await pullRealMoocCoursesAndHomeworks();
+          if (!pulled) {
+            config.lastPullOk = false;
+            config.lastFailMs = Date.now();
+            await saveState();
+            addLog("本次巡检没有写入新的作业缓存。");
+            await updateBadge();
+            return;
+          }
 
           if (config.autoAgenda) {
             await syncAllToAgenda(false);
@@ -1735,6 +1837,8 @@
           const newTodo = todo.filter(function(h) { return !prevNotified.has(h.id); });
           config.notifiedIds = todo.map(function(h) { return h.id; });
           config.lastCheckMs = nowMs;
+          config.lastFailMs = 0;
+          config.lastPullOk = true;
           await saveState();
 
           // 仅在发现「新增未交作业」或用户手动点击「立即拉取/巡检」「登录成功」时弹出顶岛提示，避免每次后台轮询重复弹窗
@@ -1800,6 +1904,10 @@
       };
 
       document.getElementById("btn-check-now").onclick = function() {
+        if (checkInFlight) {
+          addLog("上一次巡检还在进行，这次点击没有另起一次请求。");
+          return;
+        }
         runCheckCycle("手动触发");
       };
 
@@ -1951,11 +2059,12 @@
             );
           });
           const sinceLast = nowInitMs - (config.lastCheckMs || 0);
-          if (needsUpgrade || sinceLast >= 10 * 60 * 1000) {
+          const cacheFresh = config.lastPullOk === true && sinceLast >= 0 && sinceLast < 10 * 60 * 1000;
+          if (needsUpgrade || !cacheFresh) {
             addLog("检测到已保存的中国大学MOOC登录 Cookie，正在同步课程、作业与完整互评阶段…");
             await runCheckCycle("启动自动同步");
           } else {
-            addLog("已加载本地缓存的 " + homeworks.length + " 项 MOOC 作业（距离上次拉取不足 10 分钟，免重复请求）。");
+            addLog("已加载本地缓存的 " + homeworks.length + " 项 MOOC 作业（距离上次成功拉取不足 10 分钟）。点「立即拉取 / 巡检」会再请求一次。");
           }
         } else {
           updateAuthUI();
@@ -1972,8 +2081,12 @@
         });
 
         window.nidong.onTick(function(isoNow) {
-          // 后台脉冲每 60 秒触发一次，仅在距上次巡检满 15 分钟时才发起网络巡检
-          if (Date.now() - (config.lastCheckMs || 0) < 15 * 60 * 1000) {
+          // 后台脉冲每 60 秒一次。成功后 15 分钟内不重复请求；失败后同样隔 15 分钟再试，避免登录失效时每分钟打一次接口。
+          const nowTick = Date.now();
+          if (config.lastPullOk === true && nowTick - (config.lastCheckMs || 0) < 15 * 60 * 1000) {
+            return;
+          }
+          if (config.lastPullOk !== true && nowTick - (config.lastFailMs || 0) < 15 * 60 * 1000) {
             return;
           }
           runCheckCycle("后台定时巡检 " + String(isoNow).slice(11, 19));
