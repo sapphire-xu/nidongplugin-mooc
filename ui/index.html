@@ -883,7 +883,7 @@
         return !isNaN(n) && n > 0;
       }
 
-      // 列表接口在互评出分前经常没有 userScore。答卷 id、提交次数、submitStatus 以及互评详情都算已交。
+      // 列表接口在出分前 userScore 经常是 null。已交看提交次数、答卷 id 或 submitStatus。互评详情不能用来判断是否交卷。
       function isAnswerSubmitted(test, vo) {
         test = test || {};
         vo = vo || {};
@@ -1237,6 +1237,7 @@
                     selfDone: false,
                     enoughAnswer: true,
                     evalFetchedAfterEnd: false,
+                    completionRev: 2,
                     isReal: true
                   }
                 });
@@ -1249,9 +1250,7 @@
               if (!item.hasPeerReview) return;
               const inEval = nowMs >= item.evaluateStartMs && nowMs <= item.evaluateEndMs;
               const afterEval = nowMs > item.evaluateEndMs;
-              const beforeEval = nowMs < item.evaluateStartMs;
-              // 提交阶段列表字段经常是空的。未完成的互评作业要再问一次详情，eligible 表示已经交卷。
-              if (!inEval && !afterEval && !(beforeEval && !item.completed)) return;
+              if (!inEval && !afterEval) return;
 
               const prev = prevByTid[item.tid];
               if (afterEval && prev && prev.evalFetchedAfterEnd && prev.evaluateEndMs === item.evaluateEndMs) {
@@ -1267,7 +1266,6 @@
               try {
                 const detail = await fetchEvaluateDetail(item.tid);
                 if (detail && detail.eligible) {
-                  item.completed = true;
                   item.peerTotal = detail.total;
                   item.peerDone = detail.done;
                   item.selfRequired = detail.selfRequired;
@@ -2055,6 +2053,7 @@
               !h.url ||
               typeof h.hasPeerReview !== "boolean" ||
               !h.deadlineMs ||
+              h.completionRev !== 2 ||
               (h.hasPeerReview && h.evaluateEndMs && nowInitMs > h.evaluateEndMs && !h.evalFetchedAfterEnd)
             );
           });
